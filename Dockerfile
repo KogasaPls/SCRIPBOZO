@@ -1,43 +1,39 @@
-FROM python:3.11-slim as base
+FROM python:3.14-slim-bookworm
 
-ENV PYTHONFAULTHANDLER=1 \
-    PYTHONHASHSEED=random \
-    PYTHONUNBUFFERED=1 \
-    PIP_DEFAULT_TIMEOUT=100 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_NO_CACHE_DIR=1 \
-    POETRY_VERSION=1.6.0 \
-    POETRY_HOME="/opt/poetry" \
-    POETRY_VIRTUALENVS_IN_PROJECT=true \
-    POETRY_VIRTUALENVS_OPTIONS_ALWAYS_COPY=true \
-    POETRY_NO_INTERACTION=1 \
-    PYSETUP_PATH="/opt/pysetup" \
-    VENV_PATH="/opt/pysetup/.venv"
+# The installer requires curl (and certificates) to download the release archive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends curl ca-certificates ffmpeg libgl1-mesa-glx libgl1-mesa-dev libsm6 libxext6 && \
+    rm -rf /var/lib/apt/lists/*
 
-ENV PATH="$POETRY_HOME/bin:$VENV_PATH/bin:$PATH"
+# Download the latest installer
+ADD https://astral.sh/uv/install.sh /uv-installer.sh
 
-RUN apt-get update
+# Run the installer then remove it
+RUN sh /uv-installer.sh && rm /uv-installer.sh
 
-FROM base as builder
+# Ensure the installed binary is on the `PATH`
+ENV PATH="/root/.local/bin/:$PATH"
+ENV UV_COMPILE_BYTECODE=1
+ENV UV_SYSTEM_PYTHON=1
+ENV UV_LINK_MODE=copy
+ENV UV_CACHE_DIR=/root/.cache/uv
+ENV UV_PYTHON_CACHE_DIR=/root/.cache/uv/python
 
-RUN apt-get install --no-install-recommends -y curl build-essential
+WORKDIR /app
 
-RUN curl -sSL https://install.python-poetry.org | python3 -
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,source=uv.lock,target=uv.lock \
+    --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
+    uv pip install -r pyproject.toml --extra xpu
 
-WORKDIR $PYSETUP_PATH
-COPY poetry.lock.cuda poetry.lock
-COPY pyproject.toml.cuda pyproject.toml
-COPY README.md LICENSE ./
-COPY ./src ./src
 
-RUN poetry install --only main
-RUN poetry build
-RUN poetry run pip install dist/*.whl
+ADD README.md /app/README.md
+ADD pyproject.toml /app/pyproject.toml
+ADD uv.lock /app/uv.lock
 
-FROM base as runtime
+ADD ./src /app/src
 
-COPY --from=builder $PYSETUP_PATH $PYSETUP_PATH
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install -e .
 
-RUN python -m venv $VENV_PATH
-
-CMD [ "python", "-m", "scripbozo"]
+CMD ["python", "-m", "scripbozo"]
