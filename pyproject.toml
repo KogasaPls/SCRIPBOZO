@@ -3,20 +3,22 @@ name = "SCRIPBOZO"
 version = "0.1.0"
 description = "A Twitch chatbot based on GPT2 trained on MOONMOON's chat logs"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.11"
 dependencies = [
     "aiolimiter>=1.2.1",
-    "python-dotenv>=1.1.0",
-    "requests>=2.32.4",
-    "transformers>=4.52.4",
-    "twitchio>=2.10.0",
-    "ujson>=5.10.0",
-    "torch==2.7.1+rocm6.3 ; sys_platform == 'linux'",
-    "pytorch-triton-rocm>=3.3.0 ; sys_platform == 'linux'",
+    "python-dotenv>=1.1.1",
+    "requests>=2.32.5",
+    "transformers>=4.57.1",
+    "twitchio==2.10.0",
+    "ujson>=5.11.0",
 ]
 
+[project.optional-dependencies]
+rocm = ["torch==2.9.0+rocm6.4", "pytorch-triton-rocm>=3.5.0"]
+xpu = ["torch==2.10.0+xpu", "triton-xpu>=3.6.0"]
+
 [project.scripts]
-SCRIPBOZO ="scripbozo.__main__:main"
+SCRIPBOZO = "scripbozo.__main__:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -24,20 +26,36 @@ build-backend = "hatchling.build"
 
 [tool.uv]
 index-strategy = "unsafe-best-match"
+conflicts = [
+    [
+        { extra = "rocm" },
+        { extra = "xpu" },
+    ],
+]
 
 [[tool.uv.index]]
 name = "pytorch-rocm"
-url = "https://download.pytorch.org/whl/rocm6.3"
+url = "https://download.pytorch.org/whl/rocm6.4"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-xpu"
+url = "https://download.pytorch.org/whl/xpu"
 explicit = true
 
 
 [tool.uv.sources]
 torch = [
-  { index = "pytorch-rocm", marker = "sys_platform == 'linux'" },
+    { index = "pytorch-rocm", extra = "rocm" },
+    { index = "pytorch-xpu", extra = "xpu" },
 ]
 pytorch-triton-rocm = [
-  { index = "pytorch-rocm", marker = "sys_platform == 'linux'" }
+    { index = "pytorch-rocm", extra = "rocm" },
 ]
+triton-xpu = [
+    { index = "pytorch-xpu", extra = "xpu" },
+]
+
 
 [dependency-groups]
 dev = [
