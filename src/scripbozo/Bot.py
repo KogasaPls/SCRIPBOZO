@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import logging
 import sys
 import traceback
@@ -55,6 +56,13 @@ class Bot(commands.Bot):
 
         for user in self._config.users_privileged():
             self._privileged_users.add(user.lower())
+
+        # TwitchIO 2.x calls asyncio.get_event_loop() which no longer
+        # auto-creates a loop in Python 3.14+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.set_event_loop(asyncio.new_event_loop())
 
         (
             super().__init__(
