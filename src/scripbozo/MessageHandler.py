@@ -2,6 +2,8 @@ import logging
 from typing import Dict
 from typing import Set
 
+import twitchio
+
 from scripbozo.Channel import Channel
 from scripbozo.Config import Config
 from scripbozo.interfaces.LanguageModel import LanguageModel
@@ -9,7 +11,6 @@ from scripbozo.interfaces.Tokenizer import Tokenizer
 from scripbozo.Pipeline import Pipeline
 from scripbozo.util.CustomLogger import CustomLogger
 from scripbozo.util.StringUtils import contains_self_mention
-from twitchio import Message
 
 
 class MessageHandler:
@@ -32,19 +33,19 @@ class MessageHandler:
         self.model: LanguageModel = model
         self.tokenizer: Tokenizer = tokenizer
 
-    def should_reply(self, message: Message) -> bool:
-        if not message.content:
+    def should_reply(self, message: twitchio.ChatMessage) -> bool:
+        if not message.text:
             self.log.debug("Message has no content, ignoring.")
             return False
 
-        if message.channel.name in self.ignored_channels:
+        if message.broadcaster.name.lower() in self.ignored_channels:
             self.log.info("Channel is ignored, ignoring message.")
             return False
 
-        if not contains_self_mention(message.content):
+        if not contains_self_mention(message.text):
             return False
 
-        channel: Channel = self.get_channel(message.channel.name)
+        channel: Channel = self.get_channel(message.broadcaster.name.lower())
         if channel.is_offline_only() and channel.is_online:
             self.log.info("Channel is online, ignoring message.")
             return False
@@ -70,25 +71,27 @@ class MessageHandler:
 
         return self.channels[channel_name]
 
-    async def handle_message(self, message: Message) -> None:
-        channel: Channel = self.get_channel(message.channel.name)
-        await channel.add_message(message)
+    async def handle_message(self, message: twitchio.ChatMessage) -> None:
+        channel: Channel = self.get_channel(message.broadcaster.name.lower())
+        channel.add_message(message)
 
         if self.should_reply(message):
             await self.handle_reply(message, channel)
 
-    async def handle_reply(self, message: Message, channel: Channel) -> None:
+    async def handle_reply(
+        self, message: twitchio.ChatMessage, channel: Channel
+    ) -> None:
         response: str | None = Pipeline(
             self._config, self.model, self.tokenizer, channel
         ).reply(message)
 
         if response is not None:
             self.log.info(
-                f"(#{message.channel.name}) Replying to {message.author.name}:"
-                f" {response}"
+                f"(#{message.broadcaster.name}) Replying to"
+                f" {message.chatter.name}: {response}"
             )
 
             await channel.frequencyLimit.tick()
             channel.volumeLimit.tick()
 
-            await message.channel.send(response)
+            await message.respond(response)

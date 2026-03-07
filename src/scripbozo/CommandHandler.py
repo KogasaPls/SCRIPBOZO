@@ -1,5 +1,6 @@
+import twitchio
+
 from scripbozo.Command import Command
-from twitchio import Message
 
 
 class CommandHandler:
@@ -8,11 +9,11 @@ class CommandHandler:
     """
 
     @staticmethod
-    def try_parse_command(message: Message) -> Command | None:
-        if not (message.content.startswith("!")):
+    def try_parse_command(message: twitchio.ChatMessage) -> Command | None:
+        if not (message.text.startswith("!")):
             return None
 
-        key: str = message.content.split(" ")[0][1:]
+        key: str = message.text.split(" ")[0][1:]
         try:
             return Command(key)
         except ValueError:

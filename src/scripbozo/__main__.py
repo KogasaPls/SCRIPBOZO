@@ -1,4 +1,9 @@
 from scripbozo.Bot import Bot
 
-bot: Bot = Bot()
-bot.run()
+
+def main() -> None:
+    bot: Bot = Bot()
+    bot.run()
+
+
+main()

@@ -1,39 +1,38 @@
 from typing import List
 
 import torch
+import twitchio
+from torch import Tensor
+
 from scripbozo.interfaces.Tokenizer import Tokenizer
 from scripbozo.util.StringUtils import remove_self_mentions
-from torch import Tensor
-from twitchio import Message
 
 
 class WrapsMessage:
-    def __init__(self, message: Message) -> None:
-        self.message: Message = message
+    def __init__(self, message: twitchio.ChatMessage) -> None:
+        self.message: twitchio.ChatMessage = message
 
-    def get_wrapped_message(self) -> Message:
+    def get_wrapped_message(self) -> twitchio.ChatMessage:
         return self.message
 
     def message_is_empty(self) -> bool:
         return (
-            self.message is None
-            or self.message.content is None
-            or self.message.content == ""
+            self.message is None or self.message.text is None or self.message.text == ""
         )
 
 
 class TokenWrapper(WrapsMessage):
     tokens: Tensor | None
-    message: Message
+    message: twitchio.ChatMessage
 
-    def __init__(self, message: Message) -> None:
+    def __init__(self, message: twitchio.ChatMessage) -> None:
         super().__init__(message)
         self.tokens = None
 
     def tokenize(self, tokenizer: Tokenizer) -> None:
         if self.has_tokens() or self.message_is_empty():
             return
-        cleaned: str = remove_self_mentions(self.message.content)
+        cleaned: str = remove_self_mentions(self.message.text)
         self.set_tokens(tokenizer.encode(cleaned))
 
     def has_tokens(self) -> bool:
@@ -58,7 +57,7 @@ class MessageStack(List[TokenWrapper]):
         super().__init__()
         self._max_tokens = max_tokens
 
-    async def add_message(self, message: Message) -> None:
+    def add_message(self, message: twitchio.ChatMessage) -> None:
         token_wrapper: TokenWrapper = TokenWrapper(message)
         self.append(token_wrapper)
 
