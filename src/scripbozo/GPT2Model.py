@@ -1,12 +1,13 @@
 from logging import Logger
 
 import torch
+from torch import Tensor
+from transformers.models.gpt2.modeling_gpt2 import GPT2LMHeadModel as BaseModel
+
 from scripbozo.interfaces.LanguageModel import LanguageModel
 from scripbozo.ModelConfig import ModelConfig
 from scripbozo.util.CustomLogger import CustomLogger
 from scripbozo.util.TensorBuilder import TensorBuilder
-from torch import Tensor
-from transformers.models.gpt2.modeling_gpt2 import GPT2LMHeadModel as BaseModel
 
 log: Logger = CustomLogger(__name__).get_logger()
 
@@ -19,9 +20,14 @@ class GPT2Model(LanguageModel):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
         self._config = config
-        self.wrappedModel = BaseModel.from_pretrained(self._config.path()).to(
-            self.device()
+
+        model = (
+            BaseModel.from_pretrained(self._config.path())
+            .to(torch.bfloat16)
+            .to(self.device())
         )
+
+        self.wrappedModel = model
 
     def device(self) -> str:
         return self._config.cuda_device()
