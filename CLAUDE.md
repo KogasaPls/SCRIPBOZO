@@ -11,7 +11,7 @@ SCRIPBOZO is a Twitch chatbot that uses a fine-tuned GPT-2 model (trained on MOO
 - **Package manager:** [uv](https://github.com/astral-sh/uv)
 - **Python version:** 3.14+
 - **Install dependencies:** `uv sync` (or `uv sync --extra rocm` / `uv sync --extra xpu` for GPU-specific PyTorch)
-- **Run the bot:** `python -m scripbozo` (requires `.env` with NICK, CLIENT_ID, CLIENT_SECRET, BOT_ID; tokens managed by TwitchIO via OAuth flow)
+- **Run the bot:** `python -m scripbozo` (requires `.env` with NICK, CLIENT_ID, CLIENT_SECRET and a valid `twitch_auth.json`)
 - **Lint/format:** `ruff check --fix . && ruff format .`
 - **Pre-commit hooks:** `pre-commit run --all-files` (ruff lint+format, trailing whitespace, etc.)
 - **Docker build:** `docker build .` (uses xpu extra by default)
@@ -21,7 +21,7 @@ SCRIPBOZO is a Twitch chatbot that uses a fine-tuned GPT-2 model (trained on MOO
 The bot is structured as a pipeline: Twitch message -> tokenize -> GPT-2 generate -> validate -> reply.
 
 **Core flow:**
-- `Bot` (extends `twitchio.Client`) — entry point, subscribes to EventSub (chat messages, stream online/offline), handles event routing and privileged command dispatch
+- `Bot` (extends `twitchio.ext.commands.Bot`) — entry point, handles Twitch connection, event routing, and privileged command dispatch
 - `MessageHandler` — decides whether to reply (checks mentions, rate limits, channel online status), delegates to `Pipeline`
 - `Pipeline` — builds token input from channel history + duplicated message prompt, calls model, validates output with probabilistic quality checks
 - `Channel` — per-channel state: message history (`MessageStack`), rate limiters (`FrequencyLimiter`, `VolumeLimiter`), online/offline status
@@ -34,8 +34,8 @@ The bot is structured as a pipeline: Twitch message -> tokenize -> GPT-2 generat
 
 **Configuration:**
 - `config.toml` — model params, channel list (with per-channel settings like `offline_only`), user lists (bots, ignored, privileged)
-- `.env` — NICK, CLIENT_ID, CLIENT_SECRET, BOT_ID (loaded via `EnvDefault` argparse action)
-- Token management handled by TwitchIO 3.x (auto-saves to `.tio.tokens.json`); authorize via `http://localhost:4343/oauth`
+- `.env` — NICK, CLIENT_ID, CLIENT_SECRET (loaded via `EnvDefault` argparse action)
+- `twitch_auth.json` — OAuth tokens, auto-refreshed by `TwitchAuth`
 
 **Interfaces** (`src/scripbozo/interfaces/`): `LanguageModel`, `Tokenizer`, `RateLimiter` — abstract base classes using ABCMeta.
 

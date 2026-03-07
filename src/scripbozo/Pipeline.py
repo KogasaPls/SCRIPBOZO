@@ -1,9 +1,6 @@
 import logging
 import random
 
-import twitchio
-from torch import Tensor
-
 from scripbozo.Channel import Channel
 from scripbozo.Config import Config
 from scripbozo.interfaces.LanguageModel import LanguageModel
@@ -11,6 +8,8 @@ from scripbozo.interfaces.Tokenizer import Tokenizer
 from scripbozo.util.CustomLogger import CustomLogger
 from scripbozo.util.StringUtils import remove_self_mentions
 from scripbozo.util.TensorBuilder import TensorBuilder
+from torch import Tensor
+from twitchio import Message
 
 log: logging.Logger = CustomLogger(__name__).get_logger()
 
@@ -39,11 +38,11 @@ class Pipeline:
         self.tokenizer = tokenizer
         self.channel = channel
 
-    def reply(self, message: twitchio.ChatMessage) -> str | None:
+    def reply(self, message: Message) -> str | None:
         self.log_message(message)
-        assert message.text
+        assert message.content
 
-        text_to_encode: str = remove_self_mentions(message.text)[
+        text_to_encode: str = remove_self_mentions(message.content)[
             : self._config.bot_input_message_max_chars()
         ].strip()
         tokenized_message: Tensor = self.tokenizer.encode(text_to_encode)
@@ -61,9 +60,9 @@ class Pipeline:
 
         return self.generate(input_tokens)
 
-    def log_message(self, message: twitchio.ChatMessage) -> None:
+    def log_message(self, message: Message) -> None:
         self.log.info(
-            f"(#{message.broadcaster.name}) {message.chatter.name}: {message.text}"
+            f"(#{message.channel.name}) {message.author.name}: {message.content}"
         )
 
     def generate(self, input_tokens: Tensor | None = None) -> str:

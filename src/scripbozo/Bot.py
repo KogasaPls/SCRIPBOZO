@@ -1,10 +1,9 @@
 import argparse
-import asyncio
 import logging
+import sys
+import traceback
 from argparse import Namespace
-
-import twitchio
-from twitchio import eventsub
+from datetime import datetime
 
 from scripbozo.Command import Command
 from scripbozo.CommandHandler import CommandHandler
@@ -12,8 +11,11 @@ from scripbozo.Config import Config
 from scripbozo.GPT2Model import GPT2Model
 from scripbozo.GPT2Tokenizer import GPT2Tokenizer
 from scripbozo.MessageHandler import MessageHandler
+from scripbozo.TwitchAuth import TwitchAuth
 from scripbozo.util.CustomLogger import CustomLogger
 from scripbozo.util.EnvDefault import ArgParser
+from twitchio import Message
+from twitchio.ext import commands
 
 log: logging.Logger = CustomLogger(__name__).get_logger()
 
@@ -24,21 +26,26 @@ def get_args_from_env() -> argparse.Namespace:
     arg_parser.add_argument("--nick", envvar="NICK")
     arg_parser.add_argument("--client_id", envvar="CLIENT_ID")
     arg_parser.add_argument("--client_secret", envvar="CLIENT_SECRET")
-    arg_parser.add_argument("--bot_id", envvar="BOT_ID")
     return arg_parser.parse_args()
 
 
-class Bot(twitchio.Client):
+class Bot(commands.Bot):
     _config: Config
     message_handler: MessageHandler
+    auth: TwitchAuth
     _ignored_users: set[str] = set()
     _privileged_users: set[str] = set()
     args: Namespace = get_args_from_env()
-    _channel_id_map: dict[str, str] = {}
+    _live_channels_last_updated_at: datetime | None = None
 
     def __init__(self) -> None:
         self._config = Config.from_file(self.args.config)
         self.message_handler = self.create_message_handler()
+        self.auth = TwitchAuth(
+            self._config,
+            client_id=self.args.client_id,
+            client_secret=self.args.client_secret,
+        )
 
         for user in self._config.users_ignored():
             self._ignored_users.add(user.lower())
@@ -49,10 +56,15 @@ class Bot(twitchio.Client):
         for user in self._config.users_privileged():
             self._privileged_users.add(user.lower())
 
-        super().__init__(
-            client_id=self.args.client_id,
-            client_secret=self.args.client_secret,
-            bot_id=self.args.bot_id,
+        (
+            super().__init__(
+                client_secret=self.args.client_secret,
+                client_id=self.args.client_id,
+                nick=self.args.nick,
+                initial_channels=[key for key in self._config.channels().keys()],
+                token=self.auth.get_token(),
+                prefix="!",
+            ),
         )
 
     def create_message_handler(self) -> MessageHandler:
@@ -61,81 +73,61 @@ class Bot(twitchio.Client):
         model.newline_token_id = tokenizer.wrappedTokenizer.encode("\n")
         return MessageHandler(self._config, model, tokenizer)
 
-    async def setup_hook(self) -> None:
-        channel_names = [name.lower() for name in self._config.channels().keys()]
-        users = await self.fetch_users(logins=channel_names)
-
-        for user in users:
-            self._channel_id_map[user.name.lower()] = str(user.id)
-
-        subs: list[eventsub.SubscriptionPayload] = []
-        for channel_name, user_id in self._channel_id_map.items():
-            subs.append(
-                eventsub.ChatMessageSubscription(
-                    broadcaster_user_id=user_id,
-                    user_id=self.args.bot_id,
-                )
-            )
-            subs.append(
-                eventsub.StreamOnlineSubscription(
-                    broadcaster_user_id=user_id,
-                )
-            )
-            subs.append(
-                eventsub.StreamOfflineSubscription(
-                    broadcaster_user_id=user_id,
-                )
-            )
-
-        for sub in subs:
-            await self.subscribe_websocket(sub)
-
-    async def event_ready(self) -> None:
-        log.info(f"Logged in as {self.bot_id}")
-        await self.update_live_channels()
-
-    async def event_stream_online(self, payload: twitchio.StreamOnline) -> None:
-        channel_name: str = payload.broadcaster.name.lower()
-        log.info(f"Stream online: {channel_name}")
+    async def event_stream_online(self, data) -> None:
+        log.info(f"Stream online: {data}")
+        channel_name: str = data["broadcaster"].lower()
         self.message_handler.get_channel(channel_name).is_online = True
 
-    async def event_stream_offline(self, payload: twitchio.StreamOffline) -> None:
-        channel_name: str = payload.broadcaster.name.lower()
-        log.info(f"Stream offline: {channel_name}")
-        self.message_handler.get_channel(channel_name).is_online = False
+    async def event_stream_offline(self, data) -> None:
+        log.info(f"Stream offline: {data}")
+        channel = data["broadcaster"].lower()
+        self.message_handler.get_channel(channel).is_online = False
+
+    async def event_ready(self) -> None:
+        log.info(f"Logged in as {self.nick}")
+        await self.update_live_channels()
 
     async def update_live_channels(self) -> None:
         log.info("Updating live channels...")
-        channel_logins = [name.lower() for name in self._config.channels().keys()]
-        live_channels = [
-            s async for s in self.fetch_streams(user_logins=channel_logins, type="live")
-        ]
+        self._live_channels_last_updated_at = datetime.now()
+        live_channels = await self.fetch_streams(
+            user_logins=[key.lower() for key in self._config.channels().keys()],
+            type="live",
+        )
 
-        live_names = {stream.user.name.lower() for stream in live_channels}
-        log.info(f"Live channels: {', '.join(live_names)}")
-
+        log.info(
+            f"Live channels: {', '.join(list((channel.user.name for channel in live_channels)))}"
+        )
         for channel_name in self._config.channels().keys():
             channel = self.message_handler.get_channel(channel_name.lower())
-            channel.is_online = channel_name.lower() in live_names
+            channel.is_online = channel_name.lower() in (
+                channel.user.name.lower() for channel in live_channels
+            )
             log.debug(
-                f"Set channel {channel_name} to"
-                f" {'online' if channel.is_online else 'offline'}."
+                f"Set channel {channel_name} to {'online' if channel.is_online else 'offline'}."
             )
 
-    async def event_message(self, payload: twitchio.ChatMessage) -> None:
-        if self.should_ignore_message(payload):
+    async def update_live_channels_if_needed(self) -> None:
+        if (
+            self._live_channels_last_updated_at is None
+            or (datetime.now() - self._live_channels_last_updated_at).total_seconds()
+            > 600
+        ):
+            await self.update_live_channels()
+
+    async def event_message(self, message) -> None:
+        if self.should_ignore_message(message):
             return
 
-        command: Command = CommandHandler.try_parse_command(payload)
+        command: Command = CommandHandler.try_parse_command(message)
         if command is not None:
-            await self.handle_command(command, payload)
+            await self.handle_command(command, message)
             return
 
-        await self.message_handler.handle_message(payload)
+        await self.update_live_channels_if_needed()
+        await self.message_handler.handle_message(message)
 
-    async def handle_command(
-        self, command: Command, message: twitchio.ChatMessage
-    ) -> None:
+    async def handle_command(self, command: Command, message: Message):
         if not self.is_sender_privileged(message):
             return
 
@@ -143,50 +135,64 @@ class Bot(twitchio.Client):
 
         match command:
             case Command.HELP:
-                await message.respond(
+                await message.channel.send(
                     "Commands: !help, !restart, !sleep, !resume, !quit"
                 )
             case Command.RESTART:
                 log.info("Restarting...")
-                await message.respond("NOOO")
+                await message.channel.send("NOOO")
                 self.message_handler = self.create_message_handler()
             case Command.SLEEP:
-                self.message_handler.ignore_channel(message.broadcaster.name.lower())
-                await message.respond("Bedge")
+                self.message_handler.ignore_channel(message.channel.name)
+                await message.channel.send("Bedge")
             case Command.RESUME:
-                self.message_handler.unignore_channel(message.broadcaster.name.lower())
-                await message.respond("Wokege")
+                self.message_handler.unignore_channel(message.channel.name)
+                await message.channel.send("Wokege")
             case Command.QUIT | Command.CUM:
-                await message.respond("moon2CL")
+                await message.channel.send("moon2CL")
             case Command.MEDS:
                 pass
             case Command.DISCROD:
-                await message.respond("Stagg3r DUUR")
+                await message.channel.send("Stagg3r DUUR")
+            # new_handler = self.get_new_message_handler()
+
             case _:
                 pass
 
-    def is_sender_privileged(self, message: twitchio.ChatMessage) -> bool:
+    async def event_token_expired(self):
+        self.auth.refresh_token()
+        return self.auth.get_token()
+
+    def is_sender_privileged(self, message: Message) -> bool:
         return (
-            message.chatter.moderator
-            or message.chatter.broadcaster
-            or message.chatter.name.lower() in self._privileged_users
+            message.author.is_mod
+            or message.author.is_broadcaster
+            or message.author.name in self._config.users_privileged()
         )
 
-    def should_ignore_message(self, message: twitchio.ChatMessage) -> bool:
-        nick = self.args.nick.lower()
+    def should_ignore_message(self, message: Message) -> bool:
         return (
-            (message.chatter.name.lower() == nick)
-            or (not message.text)
-            or (message.chatter.name.lower() in self._ignored_users)
-            or (message.text.lower().startswith("!chain"))
+            message.echo
+            or (not message.content)
+            or (message.author.name.lower() in self._ignored_users)
+            or (message.content.lower().startswith("!chain"))
         )
 
     def run(self) -> None:
-        async def runner() -> None:
-            async with self as bot:
-                await bot.start()
+        super().run()
 
-        try:
-            asyncio.run(runner())
-        except KeyboardInterrupt:
-            log.info("Shutting down due to KeyboardInterrupt")
+        @self.event()
+        async def event_error(error, data):
+            traceback.print_exception(
+                type(error), error, error.__traceback__, file=sys.stderr
+            )
+
+        @self.event()
+        async def event_stream_online(data):
+            log.info(f"Stream online: {data}")
+            await self.event_stream_online(data)
+
+        @self.event()
+        async def event_stream_offline(data):
+            log.info(f"Stream offline: {data}")
+            await self.event_stream_offline(data)

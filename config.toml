@@ -10,6 +10,9 @@ no_repeat_ngram_size = 6
 repetition_penalty = 1.6
 min_length = 2
 
+[Twitch]
+auth_json = "twitch_auth.json"
+
 [Bot]
 max_retries_for_reply = 50
 output_max_Length = 255
@@ -32,10 +35,8 @@ Bots = [
     "poopthefirst",
     "markov_chain_bot",
     "sumbot",
-    "sumbot_",
     "scripbozo",
-    "bigwunkus",
-    "nekomancermeow"
+    "bigwunkus"
 ]
 Ignored = [
     "ruinsofmaya"

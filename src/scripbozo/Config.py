@@ -31,6 +31,9 @@ class Config:
             self._config[section_name] = {}
         return self._config[section_name]
 
+    def __twitch(self) -> Dict[str, Any]:
+        return self.__get_or_add_section("Twitch")
+
     def __bot(self) -> Dict[str, Any]:
         return self.__get_or_add_section("Bot")
 
@@ -39,6 +42,9 @@ class Config:
 
     def __generation(self) -> Dict[str, Any]:
         return self.__get_or_add_section("Generation")
+
+    def twitch_auth_json(self) -> str:
+        return self.__twitch().get("auth_json", "twitch_auth.json").strip(" '\"")
 
     def bot_input_message_max_chars(self) -> int:
         return self.__bot().get("input_message_max_chars", 200)

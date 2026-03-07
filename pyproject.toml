@@ -7,8 +7,10 @@ requires-python = ">=3.14"
 dependencies = [
     "aiolimiter>=1.2.1",
     "python-dotenv>=1.1.1",
+    "requests>=2.32.5",
     "transformers>=4.57.1",
-    "twitchio>=3.2.0",
+    "twitchio==2.10.0",
+    "ujson>=5.11.0",
 ]
 
 [project.optional-dependencies]
