@@ -1,6 +1,6 @@
 import asyncio
-import json
 import itertools
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,16 +10,29 @@ import aiohttp
 import torch
 import twitchio
 from twitchio.http import HTTPClient
+from twitchio.types_.conduits import WelcomeSession
+from twitchio.types_.eventsub import BaseBroadcasterEvent
 
 from scripbozo.Bot import Bot
 from scripbozo.Config import Config
 
-BROADCASTER = {
+BROADCASTER: BaseBroadcasterEvent = {
     "broadcaster_user_id": "42",
     "broadcaster_user_login": "alice",
     "broadcaster_user_name": "Alice",
 }
 START = "2026-01-01T00:00:00Z"
+
+
+def welcome_session(session_id: str) -> WelcomeSession:
+    return {
+        "id": session_id,
+        "status": "connected",
+        "keepalive_timeout_seconds": 10,
+        "connected_at": START,
+        "reconnect_url": None,
+    }
+
 
 LIVE_STREAM = {
     "id": "stream",
@@ -94,13 +107,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 json.dumps(
                     {
                         "metadata": {"message_type": "session_welcome"},
-                        "payload": {
-                            "session": {
-                                "id": "session",
-                                "keepalive_timeout_seconds": 10,
-                                "connected_at": START,
-                            }
-                        },
+                        "payload": {"session": welcome_session("session")},
                     }
                 ),
                 None,
@@ -250,7 +257,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.event_message(self.chat("mybot hello"))
         self.assertEqual(self.sent, [])
         await self.bot.event_stream_offline(
-            twitchio.StreamOffline(BROADCASTER | {"id": "stream"}, http=self.bot.http)
+            twitchio.StreamOffline({**BROADCASTER, "id": "stream"}, http=self.bot.http)
         )
         await self.bot.event_message(self.chat("mybot hello"))
         self.assertEqual([m["message"] for m in self.sent], ["generated reply"])
@@ -282,7 +289,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(started.wait(), timeout=1)
             await self.bot.event_stream_online(
                 twitchio.StreamOnline(
-                    BROADCASTER | {"id": "stream", "type": "live", "started_at": START},
+                    {
+                        **BROADCASTER,
+                        "id": "stream",
+                        "type": "live",
+                        "started_at": START,
+                    },
                     http=self.bot.http,
                 )
             )
@@ -411,16 +423,58 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, [])
         self.assertEqual(self.bot.channels, {"43": "bob"})
 
+    async def test_delayed_first_welcome_keeps_the_startup_stream_snapshot(self):
+        release = asyncio.Event()
+        finished = asyncio.Event()
+        welcome = self.bot.event_websocket_welcome
+
+        async def delayed(payload):
+            await release.wait()
+            await welcome(payload)
+            finished.set()
+
+        with patch.object(self.bot, "event_websocket_welcome", delayed):
+            await self.login()
+            release.set()
+            await asyncio.wait_for(finished.wait(), timeout=1)
+        self.assertIs(self.bot.message_handler.get_channel("Alice").is_online, False)
+
     async def test_stream_status_is_rechecked_when_the_websocket_reconnects(self):
         await self.login()
         self.live = [LIVE_STREAM]
-        await self.bot.event_websocket_welcome(
-            twitchio.WebsocketWelcome(
-                {"id": "new", "connected_at": START, "keepalive_timeout_seconds": 10}
-            )
+        self.bot.dispatch(
+            "websocket_welcome",
+            twitchio.WebsocketWelcome(welcome_session("new")),
         )
+        await asyncio.sleep(0)
         await self.bot.event_message(self.chat("mybot hello"))
         self.assertEqual(self.sent, [])
+
+    async def test_missing_stream_events_use_shorter_helix_polling(self):
+        async def limited(route):
+            if (
+                route.path == "eventsub/subscriptions"
+                and route.json["type"] == "stream.online"
+            ):
+                raise twitchio.HTTPException(
+                    status=429, extra="Maximum subscription cost exceeded"
+                )
+            return await self.request(route)
+
+        with (
+            patch.object(HTTPClient, "request", side_effect=limited),
+            patch("scripbozo.Bot.monotonic", return_value=100) as clock,
+            self.assertLogs("scripbozo.Bot", level="WARNING"),
+        ):
+            await self.login()
+            self.live = [LIVE_STREAM]
+            clock.return_value += 31
+            await self.bot.event_message(self.chat("mybot hello"))
+            self.assertEqual(self.sent, [])
+            self.live = []
+            clock.return_value += 31
+            await self.bot.event_message(self.chat("mybot hello"))
+        self.assertEqual([m["message"] for m in self.sent], ["generated reply"])
 
     async def test_one_denied_chat_does_not_disable_other_channels(self):
         async def restricted(route):

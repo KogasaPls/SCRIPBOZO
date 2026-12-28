@@ -29,7 +29,9 @@ class Bot(twitchio.Client):
         self.message_handler = MessageHandler(config, nick)
         self.channels: dict[str, str] = {}
         self.offline_only: set[str] = set()
+        self._websocket_id: str | None = None
         self._next_stream_check = 0.0
+        self._stream_check_interval = 600
         self._stream_lock = asyncio.Lock()
         self._recent_messages: OrderedDict[str, None] = OrderedDict()
         self._privileged_users = {user.lower() for user in config.users_privileged()}
@@ -84,7 +86,9 @@ class Bot(twitchio.Client):
                 eventsub.StreamOnlineSubscription,
                 eventsub.StreamOfflineSubscription,
             ):
-                await self._subscribe(subscription(broadcaster_user_id=user_id))
+                if not await self._subscribe(subscription(broadcaster_user_id=user_id)):
+                    # Stream subscriptions can exceed Twitch's WebSocket cost limit.
+                    self._stream_check_interval = 30
 
         await self.update_live_channels_if_needed()
         for user_id in list(self.channels):
@@ -135,14 +139,23 @@ class Bot(twitchio.Client):
             self.channels.pop(user_id, None)
             self.offline_only.discard(user_id)
         elif name and user_id in self.offline_only:
+            self._stream_check_interval = 30
             self._next_stream_check = 0.0
             self.message_handler.get_channel(name).is_online = None
 
     async def event_websocket_welcome(self, payload: twitchio.WebsocketWelcome) -> None:
-        # Events missed while disconnected are not replayed.
-        self._next_stream_check = 0.0
-        for user_id in self.offline_only:
-            self.message_handler.get_channel(self.channels[user_id]).is_online = None
+        previous = self._websocket_id
+        self._websocket_id = payload.id
+        # The initial welcome can run after setup_hook has fetched live status.
+        if previous is None or previous == payload.id:
+            return
+
+        # Twitch does not replay events missed while disconnected.
+        async with self._stream_lock:
+            self._next_stream_check = 0.0
+            for user_id in self.offline_only:
+                channel = self.message_handler.get_channel(self.channels[user_id])
+                channel.is_online = None
 
     async def event_stream_online(self, payload: twitchio.StreamOnline) -> None:
         async with self._stream_lock:
@@ -174,7 +187,8 @@ class Bot(twitchio.Client):
             for user_id in self.offline_only:
                 channel = self.message_handler.get_channel(self.channels[user_id])
                 channel.is_online = None if live is None else user_id in live
-            self._next_stream_check = monotonic() + (30 if live is None else 600)
+            delay = 30 if live is None else self._stream_check_interval
+            self._next_stream_check = monotonic() + delay
 
     async def event_message(self, message: twitchio.ChatMessage) -> None:
         chatter = message.chatter
