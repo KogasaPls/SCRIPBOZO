@@ -9,13 +9,14 @@ dependencies = [
     "python-dotenv>=1.1.1",
     "requests>=2.32.5",
     "transformers>=4.57.1",
+    # Last IRC-based release; 3.x is EventSub-only.
     "twitchio==2.10.0",
     "ujson>=5.11.0",
 ]
 
 [project.optional-dependencies]
-rocm = ["torch==2.9.0+rocm6.4", "pytorch-triton-rocm>=3.5.0"]
-xpu = ["torch==2.10.0+xpu", "triton-xpu>=3.6.0"]
+rocm = ["torch==2.16.0+rocm10.2", "triton-rocm>=3.9.0"]
+xpu = ["torch==2.16.0+xpu", "triton-xpu>=3.9.1"]
 
 [project.scripts]
 SCRIPBOZO = "scripbozo.__main__:main"
@@ -25,6 +26,39 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.uv]
+# torch's ROCm wheels depend on these split SDK packages. PyPI only has unrelated
+# placeholders under the same names, so each is tied to the PyTorch index below.
+constraint-dependencies = [
+    "rocm==10.2.*",
+    "rocm-sdk-core==10.2.*",
+    "rocm-sdk-devel==10.2.*",
+    "rocm-sdk-device-gfx1010==10.2.*",
+    "rocm-sdk-device-gfx1011==10.2.*",
+    "rocm-sdk-device-gfx1012==10.2.*",
+    "rocm-sdk-device-gfx1030==10.2.*",
+    "rocm-sdk-device-gfx1031==10.2.*",
+    "rocm-sdk-device-gfx1032==10.2.*",
+    "rocm-sdk-device-gfx1033==10.2.*",
+    "rocm-sdk-device-gfx1034==10.2.*",
+    "rocm-sdk-device-gfx1035==10.2.*",
+    "rocm-sdk-device-gfx1036==10.2.*",
+    "rocm-sdk-device-gfx1100==10.2.*",
+    "rocm-sdk-device-gfx1101==10.2.*",
+    "rocm-sdk-device-gfx1102==10.2.*",
+    "rocm-sdk-device-gfx1103==10.2.*",
+    "rocm-sdk-device-gfx1150==10.2.*",
+    "rocm-sdk-device-gfx1151==10.2.*",
+    "rocm-sdk-device-gfx1152==10.2.*",
+    "rocm-sdk-device-gfx1153==10.2.*",
+    "rocm-sdk-device-gfx1200==10.2.*",
+    "rocm-sdk-device-gfx1201==10.2.*",
+    "rocm-sdk-device-gfx1250==10.2.*",
+    "rocm-sdk-device-gfx908==10.2.*",
+    "rocm-sdk-device-gfx90a==10.2.*",
+    "rocm-sdk-device-gfx942==10.2.*",
+    "rocm-sdk-device-gfx950==10.2.*",
+    "rocm-sdk-libraries==10.2.*",
+]
 index-strategy = "unsafe-best-match"
 conflicts = [
     [
@@ -35,7 +69,7 @@ conflicts = [
 
 [[tool.uv.index]]
 name = "pytorch-rocm"
-url = "https://download.pytorch.org/whl/rocm6.4"
+url = "https://download.pytorch.org/whl/rocm10.2"
 explicit = true
 
 [[tool.uv.index]]
@@ -45,11 +79,40 @@ explicit = true
 
 
 [tool.uv.sources]
+rocm = { index = "pytorch-rocm" }
+rocm-sdk-core = { index = "pytorch-rocm" }
+rocm-sdk-devel = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1010 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1011 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1012 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1030 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1031 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1032 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1033 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1034 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1035 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1036 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1100 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1101 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1102 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1103 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1150 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1151 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1152 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1153 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1200 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1201 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx1250 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx908 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx90a = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx942 = { index = "pytorch-rocm" }
+rocm-sdk-device-gfx950 = { index = "pytorch-rocm" }
+rocm-sdk-libraries = { index = "pytorch-rocm" }
 torch = [
     { index = "pytorch-rocm", extra = "rocm" },
     { index = "pytorch-xpu", extra = "xpu" },
 ]
-pytorch-triton-rocm = [
+triton-rocm = [
     { index = "pytorch-rocm", extra = "rocm" },
 ]
 triton-xpu = [
@@ -63,3 +126,7 @@ dev = [
     "ruff>=0.12.0",
     "setuptools>=80.9.0",
 ]
+
+[tool.ruff.lint]
+# Newer ruff releases enable far more by default; keep the established set.
+select = ["E4", "E7", "E9", "F"]
