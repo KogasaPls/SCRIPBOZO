@@ -1,94 +1,72 @@
-import logging
-from typing import Dict
-from typing import Set
+import asyncio
+import re
 
 from scripbozo.Channel import Channel
 from scripbozo.Config import Config
 from scripbozo.interfaces.LanguageModel import LanguageModel
 from scripbozo.interfaces.Tokenizer import Tokenizer
 from scripbozo.Pipeline import Pipeline
-from scripbozo.util.CustomLogger import CustomLogger
-from scripbozo.util.StringUtils import contains_self_mention
-from twitchio import Message
 
 
 class MessageHandler:
-    """
-    Receives input from a chat server, tokenizes it, passes it to the model,
-    then sends a reply if one is generated.
-    """
+    """Track channel history and generate replies to mentions."""
 
-    _config: Config
-    model: LanguageModel
-    tokenizer: Tokenizer
-    channels: Dict[str, Channel] = {}
-    ignored_channels: Set[str] = set()
-    log: logging.Logger = CustomLogger(__name__).get_logger()
-
-    def __init__(
-        self, config: Config, model: LanguageModel, tokenizer: Tokenizer
-    ) -> None:
+    def __init__(self, config: Config, nick: str) -> None:
         self._config = config
-        self.model: LanguageModel = model
-        self.tokenizer: Tokenizer = tokenizer
+        self._mention = re.compile(re.escape(nick), re.IGNORECASE)
+        self.model: LanguageModel
+        self.tokenizer: Tokenizer
+        self.channels: dict[str, Channel] = {}
+        self.ignored_channels: set[str] = set()
+        self._generation_lock = asyncio.Lock()
 
-    def should_reply(self, message: Message) -> bool:
-        if not message.content:
-            self.log.debug("Message has no content, ignoring.")
-            return False
+    def _load_model(self) -> tuple[LanguageModel, Tokenizer]:
+        from scripbozo.GPT2Model import GPT2Model
+        from scripbozo.GPT2Tokenizer import GPT2Tokenizer
 
-        if message.channel.name in self.ignored_channels:
-            self.log.info("Channel is ignored, ignoring message.")
-            return False
+        config = self._config.model()
+        tokenizer = GPT2Tokenizer(config.path())
+        model = GPT2Model(config)
+        model.newline_token_id = tokenizer.newline_token_id
+        return model, tokenizer
 
-        if not contains_self_mention(message.content):
-            return False
+    async def reload_model(self) -> None:
+        async with self._generation_lock:
+            self.model, self.tokenizer = await asyncio.to_thread(self._load_model)
 
-        channel: Channel = self.get_channel(message.channel.name)
-        if channel.is_offline_only() and channel.is_online:
-            self.log.info("Channel is online, ignoring message.")
-            return False
-
-        if channel.frequencyLimit.is_rate_limited():
-            self.log.info("Rate limited, ignoring message.")
-            return False
-
-        return True
+    def should_reply(self, channel: Channel) -> bool:
+        return (
+            channel.name not in self.ignored_channels
+            and (not channel.is_offline_only() or channel.is_online is False)
+            and not channel.frequencyLimit.is_rate_limited()
+        )
 
     def ignore_channel(self, channel_name: str) -> None:
-        self.log.info(f"Ignoring channel {channel_name}")
         self.ignored_channels.add(channel_name)
 
     def unignore_channel(self, channel_name: str) -> None:
-        if channel_name in self.ignored_channels:
-            self.log.info(f"Unignoring channel {channel_name}")
-            self.ignored_channels.remove(channel_name)
+        self.ignored_channels.discard(channel_name)
 
     def get_channel(self, channel_name: str) -> Channel:
         if channel_name not in self.channels:
             self.channels[channel_name] = Channel(self._config, channel_name)
-
         return self.channels[channel_name]
 
-    async def handle_message(self, message: Message) -> None:
-        channel: Channel = self.get_channel(message.channel.name)
-        await channel.add_message(message)
+    async def handle_message(self, channel_name: str, text: str) -> str | None:
+        channel = self.get_channel(channel_name)
+        cleaned, mentions = self._mention.subn("", text)
+        channel.add_message(cleaned)
+        if not mentions or not self.should_reply(channel):
+            return None
 
-        if self.should_reply(message):
-            await self.handle_reply(message, channel)
-
-    async def handle_reply(self, message: Message, channel: Channel) -> None:
-        response: str | None = Pipeline(
-            self._config, self.model, self.tokenizer, channel
-        ).reply(message)
-
-        if response is not None:
-            self.log.info(
-                f"(#{message.channel.name}) Replying to {message.author.name}:"
-                f" {response}"
-            )
-
+        # Only one inference at a time. Stream events and commands can still run.
+        async with self._generation_lock:
+            if not self.should_reply(channel):
+                return None
+            pipeline = Pipeline(self._config, self.model, self.tokenizer, channel)
+            response = await pipeline.reply(cleaned)
+            if not self.should_reply(channel):
+                return None
             await channel.frequencyLimit.tick()
             channel.volumeLimit.tick()
-
-            await message.channel.send(response)
+            return response

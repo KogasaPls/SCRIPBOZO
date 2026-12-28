@@ -1,4 +1,3 @@
-import logging
 from dataclasses import dataclass
 
 from scripbozo.ChannelConfig import ChannelConfig
@@ -6,10 +5,8 @@ from scripbozo.Config import Config
 from scripbozo.FrequencyLimiter import FrequencyLimiter
 from scripbozo.interfaces.Tokenizer import Tokenizer
 from scripbozo.MessageStack import MessageStack
-from scripbozo.util.CustomLogger import CustomLogger
 from scripbozo.VolumeLimiter import VolumeLimiter
 from torch import Tensor
-from twitchio import Message
 
 
 @dataclass
@@ -18,8 +15,7 @@ class Channel:
     frequencyLimit: FrequencyLimiter
     volumeLimit: VolumeLimiter
     messages: MessageStack
-    log: logging.Logger = CustomLogger(__name__).get_logger()
-    is_online: bool = False
+    is_online: bool | None = None
 
     def __init__(self, config: Config, channel_name: str):
         self._config = config.channel(channel_name)
@@ -31,9 +27,9 @@ class Channel:
     def __str__(self) -> str:
         return f"#{self._config.name()}"
 
-    async def add_message(self, message: Message) -> None:
+    def add_message(self, message: str) -> None:
         self.volumeLimit.increment()
-        await self.messages.add_message(message)
+        self.messages.add_message(message)
 
     def get_tokens(self, tokenizer: Tokenizer) -> Tensor:
         return self.messages.tokenize(tokenizer)

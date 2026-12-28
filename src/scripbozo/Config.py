@@ -3,7 +3,6 @@ from os import PathLike
 from pathlib import Path
 from typing import Any
 from typing import Dict
-from typing import List
 
 from scripbozo.ChannelConfig import ChannelConfig
 from scripbozo.ModelConfig import ModelConfig
@@ -71,14 +70,14 @@ class Config:
     def generation_prompt_duplication_factor(self) -> int:
         return self.__generation().get("prompt_duplication_factor", 3)
 
-    def users(self) -> Dict[str, Dict[str, Any]]:
+    def users(self) -> dict[str, list[str]]:
         return self.__get_or_add_section("Users")
 
-    def users_bots(self) -> Dict[str, List[str]]:
+    def users_bots(self) -> list[str]:
         return self.users().get("Bots", [])
 
-    def users_ignored(self) -> Dict[str, List[str]]:
+    def users_ignored(self) -> list[str]:
         return self.users().get("Ignored", [])
 
-    def users_privileged(self) -> Dict[str, List[str]]:
+    def users_privileged(self) -> list[str]:
         return self.users().get("Privileged", [])

@@ -1,206 +1,244 @@
-import argparse
 import asyncio
 import logging
-import sys
-import traceback
-from argparse import Namespace
-from datetime import datetime
+from collections import OrderedDict
+from pathlib import Path
+from time import monotonic
+
+import twitchio
+from aiohttp import ClientError
+from twitchio import eventsub
 
 from scripbozo.Command import Command
 from scripbozo.CommandHandler import CommandHandler
 from scripbozo.Config import Config
-from scripbozo.GPT2Model import GPT2Model
-from scripbozo.GPT2Tokenizer import GPT2Tokenizer
 from scripbozo.MessageHandler import MessageHandler
 from scripbozo.TwitchAuth import TwitchAuth
 from scripbozo.util.CustomLogger import CustomLogger
-from scripbozo.util.EnvDefault import ArgParser
-from twitchio import Message
-from twitchio.ext import commands
 
 log: logging.Logger = CustomLogger(__name__).get_logger()
 
 
-def get_args_from_env() -> argparse.Namespace:
-    arg_parser: ArgParser = ArgParser()
-    arg_parser.add_argument("--config", envvar="CONFIG", default="config.toml")
-    arg_parser.add_argument("--nick", envvar="NICK")
-    arg_parser.add_argument("--client_id", envvar="CLIENT_ID")
-    arg_parser.add_argument("--client_secret", envvar="CLIENT_SECRET")
-    return arg_parser.parse_args()
+class Bot(twitchio.Client):
+    def __init__(
+        self, config: Config, *, nick: str, client_id: str, client_secret: str
+    ) -> None:
+        super().__init__(client_id=client_id, client_secret=client_secret)
+        self._config = config
+        self.auth = TwitchAuth(Path(config.twitch_auth_json()), nick)
+        self.chat_user_id = ""
+        self.message_handler = MessageHandler(config, nick)
+        self.channels: dict[str, str] = {}
+        self.offline_only: set[str] = set()
+        self._next_stream_check = 0.0
+        self._stream_lock = asyncio.Lock()
+        self._recent_messages: OrderedDict[str, None] = OrderedDict()
+        self._privileged_users = {user.lower() for user in config.users_privileged()}
+        self._ignored_users = {
+            user.lower()
+            for user in (*config.users_bots(), *config.users_ignored(), nick)
+        }
 
+    async def load_tokens(self, path: str | None = None, /) -> None:
+        self.chat_user_id = await self.auth.load(self)
 
-class Bot(commands.Bot):
-    _config: Config
-    message_handler: MessageHandler
-    auth: TwitchAuth
-    _ignored_users: set[str] = set()
-    _privileged_users: set[str] = set()
-    args: Namespace = get_args_from_env()
-    _live_channels_last_updated_at: datetime | None = None
+    async def event_token_refreshed(
+        self, payload: twitchio.TokenRefreshedPayload
+    ) -> None:
+        if payload.user_id == self.chat_user_id:
+            self.auth.save(payload.token, payload.refresh_token, payload.expires_in)
 
-    def __init__(self) -> None:
-        self._config = Config.from_file(self.args.config)
-        self.message_handler = self.create_message_handler()
-        self.auth = TwitchAuth(
-            self._config,
-            client_id=self.args.client_id,
-            client_secret=self.args.client_secret,
-        )
-
-        for user in self._config.users_ignored():
-            self._ignored_users.add(user.lower())
-
-        for user in self._config.users_bots():
-            self._ignored_users.add(user.lower())
-
-        for user in self._config.users_privileged():
-            self._privileged_users.add(user.lower())
-
-        # TwitchIO 2.x calls asyncio.get_event_loop() which no longer
-        # auto-creates a loop in Python 3.14+
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            asyncio.set_event_loop(asyncio.new_event_loop())
-
-        (
-            super().__init__(
-                client_secret=self.args.client_secret,
-                client_id=self.args.client_id,
-                nick=self.args.nick,
-                initial_channels=[key for key in self._config.channels().keys()],
-                token=self.auth.get_token(),
-                prefix="!",
-            ),
-        )
-
-    def create_message_handler(self) -> MessageHandler:
-        model: GPT2Model = GPT2Model(self._config.model())
-        tokenizer: GPT2Tokenizer = GPT2Tokenizer()
-        model.newline_token_id = tokenizer.wrappedTokenizer.encode("\n")
-        return MessageHandler(self._config, model, tokenizer)
-
-    async def event_stream_online(self, data) -> None:
-        log.info(f"Stream online: {data}")
-        channel_name: str = data["broadcaster"].lower()
-        self.message_handler.get_channel(channel_name).is_online = True
-
-    async def event_stream_offline(self, data) -> None:
-        log.info(f"Stream offline: {data}")
-        channel = data["broadcaster"].lower()
-        self.message_handler.get_channel(channel).is_online = False
-
-    async def event_ready(self) -> None:
-        log.info(f"Logged in as {self.nick}")
-        await self.update_live_channels()
-
-    async def update_live_channels(self) -> None:
-        log.info("Updating live channels...")
-        self._live_channels_last_updated_at = datetime.now()
-        live_channels = await self.fetch_streams(
-            user_logins=[key.lower() for key in self._config.channels().keys()],
-            type="live",
-        )
-
-        log.info(
-            f"Live channels: {', '.join(list((channel.user.name for channel in live_channels)))}"
-        )
-        for channel_name in self._config.channels().keys():
-            channel = self.message_handler.get_channel(channel_name.lower())
-            channel.is_online = channel_name.lower() in (
-                channel.user.name.lower() for channel in live_channels
+    async def event_error(self, payload: twitchio.EventErrorPayload) -> None:
+        # OAuth failures can include credentials in the request URL.
+        error = payload.error
+        listener = getattr(payload.listener, "__name__", "event listener")
+        if isinstance(error, twitchio.HTTPException):
+            log.error("Twitch request failed in %s (HTTP %s)", listener, error.status)
+        elif isinstance(error, ClientError):
+            log.error(
+                "Twitch request failed in %s (%s)", listener, type(error).__name__
             )
-            log.debug(
-                f"Set channel {channel_name} to {'online' if channel.is_online else 'offline'}."
-            )
+        else:
+            await super().event_error(payload)
 
-    async def update_live_channels_if_needed(self) -> None:
-        if (
-            self._live_channels_last_updated_at is None
-            or (datetime.now() - self._live_channels_last_updated_at).total_seconds()
-            > 600
-        ):
-            await self.update_live_channels()
+    async def setup_hook(self) -> None:
+        # Keep the configured key (including case) for channel-specific settings.
+        names = {name.lower(): name for name in self._config.channels()}
+        if not names:
+            raise ValueError("No Twitch channels configured.")
+        users = await self.fetch_users(logins=list(names))
+        for user in users:
+            if not user.name:
+                continue
+            name = names.pop(user.name.lower())
+            self.channels[user.id] = name
+            if self._config.channel(name).offline_only():
+                self.offline_only.add(user.id)
+        if names:
+            log.warning("Unknown Twitch channels: %s", ", ".join(names))
+        if not self.channels:
+            raise ValueError("No configured Twitch channels were found.")
 
-    async def event_message(self, message) -> None:
-        if self.should_ignore_message(message):
-            return
-
-        command: Command = CommandHandler.try_parse_command(message)
-        if command is not None:
-            await self.handle_command(command, message)
-            return
+        await self.message_handler.reload_model()
+        for user_id in self.offline_only.copy():
+            for subscription in (
+                eventsub.StreamOnlineSubscription,
+                eventsub.StreamOfflineSubscription,
+            ):
+                await self._subscribe(subscription(broadcaster_user_id=user_id))
 
         await self.update_live_channels_if_needed()
-        await self.message_handler.handle_message(message)
+        for user_id in list(self.channels):
+            chat = eventsub.ChatMessageSubscription(
+                broadcaster_user_id=user_id, user_id=self.chat_user_id
+            )
+            if not await self._subscribe(chat):
+                self.channels.pop(user_id, None)
+                self.offline_only.discard(user_id)
+        if not self.channels:
+            raise RuntimeError("No Twitch chat subscriptions succeeded.")
 
-    async def handle_command(self, command: Command, message: Message):
-        if not self.is_sender_privileged(message):
+    async def _subscribe(self, subscription: eventsub.SubscriptionPayload) -> bool:
+        try:
+            result = await self.subscribe_websocket(
+                subscription, token_for=self.chat_user_id
+            )
+        except twitchio.HTTPException as error:
+            if error.status not in (403, 429):
+                raise
+            reason = f"HTTP {error.status}"
+        else:
+            if result:
+                return True
+            reason = "subscription already exists"
+        user_id = subscription.condition["broadcaster_user_id"]
+        name = self.channels.get(user_id, user_id)
+        log.warning(
+            "Cannot subscribe to %s for #%s (%s)", subscription.type, name, reason
+        )
+        return False
+
+    async def event_ready(self) -> None:
+        log.info("Logged in as %s", self.auth.nick)
+
+    async def event_subscription_revoked(
+        self, payload: twitchio.SubscriptionRevoked
+    ) -> None:
+        user_id = payload.raw["condition"]["broadcaster_user_id"]
+        name = self.channels.get(user_id)
+        log.warning(
+            "Twitch revoked %s for #%s (%s)",
+            payload.type,
+            name or user_id,
+            payload.status.value,
+        )
+        if payload.type == "channel.chat.message":
+            self.channels.pop(user_id, None)
+            self.offline_only.discard(user_id)
+        elif name and user_id in self.offline_only:
+            self._next_stream_check = 0.0
+            self.message_handler.get_channel(name).is_online = None
+
+    async def event_websocket_welcome(self, payload: twitchio.WebsocketWelcome) -> None:
+        # Events missed while disconnected are not replayed.
+        self._next_stream_check = 0.0
+        for user_id in self.offline_only:
+            self.message_handler.get_channel(self.channels[user_id]).is_online = None
+
+    async def event_stream_online(self, payload: twitchio.StreamOnline) -> None:
+        async with self._stream_lock:
+            if name := self.channels.get(payload.broadcaster.id):
+                self.message_handler.get_channel(name).is_online = True
+
+    async def event_stream_offline(self, payload: twitchio.StreamOffline) -> None:
+        async with self._stream_lock:
+            if name := self.channels.get(payload.broadcaster.id):
+                self.message_handler.get_channel(name).is_online = False
+
+    async def update_live_channels_if_needed(self) -> None:
+        if not self.offline_only or monotonic() < self._next_stream_check:
+            return
+        async with self._stream_lock:
+            if monotonic() < self._next_stream_check:
+                return
+            try:
+                streams = self.fetch_streams(
+                    user_ids=list(self.offline_only), type="live"
+                )
+                live = {stream.user.id async for stream in streams}
+            except (twitchio.HTTPException, ClientError, OSError) as error:
+                log.warning(
+                    "Unable to check live channels (%s), retrying in 30s",
+                    type(error).__name__,
+                )
+                live = None
+            for user_id in self.offline_only:
+                channel = self.message_handler.get_channel(self.channels[user_id])
+                channel.is_online = None if live is None else user_id in live
+            self._next_stream_check = monotonic() + (30 if live is None else 600)
+
+    async def event_message(self, message: twitchio.ChatMessage) -> None:
+        chatter = message.chatter
+        channel = self.channels.get(message.broadcaster.id)
+        if (
+            not channel
+            or not message.text
+            or not chatter.name
+            or message.source_broadcaster is not None
+            or chatter.id == self.chat_user_id
+            or chatter.name.lower() in self._ignored_users
+            or message.text.lower().startswith("!chain")
+            or message.id in self._recent_messages
+        ):
             return
 
-        log.info(f"Command: {command}")
+        # EventSub may redeliver a notification, including privileged commands.
+        self._recent_messages[message.id] = None
+        if len(self._recent_messages) > 1024:
+            self._recent_messages.popitem(last=False)
 
+        command = CommandHandler.try_parse_command(message.text)
+        if command is not None:
+            if not (
+                chatter.moderator
+                or chatter.broadcaster
+                or chatter.name.lower() in self._privileged_users
+            ):
+                return
+            response = self.handle_command(command, channel)
+        else:
+            if message.broadcaster.id in self.offline_only:
+                await self.update_live_channels_if_needed()
+            response = await self.message_handler.handle_message(channel, message.text)
+
+        if response and message.broadcaster.id in self.channels:
+            # TwitchIO also falls back to the app token if a managed token is lost.
+            if self.chat_user_id not in self.tokens:
+                log.error("Bot token unavailable. Run with --authorize and restart.")
+                return
+            await message.broadcaster.send_message(
+                response, sender=self.chat_user_id, token_for=self.chat_user_id
+            )
+            if command is None:
+                log.info("(#%s) Replied to %s: %s", channel, chatter.name, response)
+            if command is Command.RESTART:
+                await self.message_handler.reload_model()
+
+    def handle_command(self, command: Command, channel: str) -> str | None:
+        log.info("Command in #%s: %s", channel, command)
         match command:
             case Command.HELP:
-                await message.channel.send(
-                    "Commands: !help, !restart, !sleep, !resume, !quit"
-                )
+                return "Commands: !help, !restart, !sleep, !resume, !quit"
             case Command.RESTART:
-                log.info("Restarting...")
-                await message.channel.send("NOOO")
-                self.message_handler = self.create_message_handler()
+                return "NOOO"
             case Command.SLEEP:
-                self.message_handler.ignore_channel(message.channel.name)
-                await message.channel.send("Bedge")
+                self.message_handler.ignore_channel(channel)
+                return "Bedge"
             case Command.RESUME:
-                self.message_handler.unignore_channel(message.channel.name)
-                await message.channel.send("Wokege")
+                self.message_handler.unignore_channel(channel)
+                return "Wokege"
             case Command.QUIT | Command.CUM:
-                await message.channel.send("moon2CL")
-            case Command.MEDS:
-                pass
+                return "moon2CL"
             case Command.DISCROD:
-                await message.channel.send("Stagg3r DUUR")
-            # new_handler = self.get_new_message_handler()
-
+                return "Stagg3r DUUR"
             case _:
-                pass
-
-    async def event_token_expired(self):
-        self.auth.refresh_token()
-        return self.auth.get_token()
-
-    def is_sender_privileged(self, message: Message) -> bool:
-        return (
-            message.author.is_mod
-            or message.author.is_broadcaster
-            or message.author.name in self._config.users_privileged()
-        )
-
-    def should_ignore_message(self, message: Message) -> bool:
-        return (
-            message.echo
-            or (not message.content)
-            or (message.author.name.lower() in self._ignored_users)
-            or (message.content.lower().startswith("!chain"))
-        )
-
-    def run(self) -> None:
-        super().run()
-
-        @self.event()
-        async def event_error(error, data):
-            traceback.print_exception(
-                type(error), error, error.__traceback__, file=sys.stderr
-            )
-
-        @self.event()
-        async def event_stream_online(data):
-            log.info(f"Stream online: {data}")
-            await self.event_stream_online(data)
-
-        @self.event()
-        async def event_stream_offline(data):
-            log.info(f"Stream offline: {data}")
-            await self.event_stream_offline(data)
+                return None

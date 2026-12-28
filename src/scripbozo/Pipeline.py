@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import random
 
@@ -6,10 +7,8 @@ from scripbozo.Config import Config
 from scripbozo.interfaces.LanguageModel import LanguageModel
 from scripbozo.interfaces.Tokenizer import Tokenizer
 from scripbozo.util.CustomLogger import CustomLogger
-from scripbozo.util.StringUtils import remove_self_mentions
 from scripbozo.util.TensorBuilder import TensorBuilder
 from torch import Tensor
-from twitchio import Message
 
 log: logging.Logger = CustomLogger(__name__).get_logger()
 
@@ -24,8 +23,6 @@ class Pipeline:
     tokenizer: Tokenizer
     channel: Channel
 
-    log: logging.Logger = CustomLogger(__name__).get_logger()
-
     def __init__(
         self,
         config: Config,
@@ -38,13 +35,8 @@ class Pipeline:
         self.tokenizer = tokenizer
         self.channel = channel
 
-    def reply(self, message: Message) -> str | None:
-        self.log_message(message)
-        assert message.content
-
-        text_to_encode: str = remove_self_mentions(message.content)[
-            : self._config.bot_input_message_max_chars()
-        ].strip()
+    async def reply(self, message: str) -> str:
+        text_to_encode = message[: self._config.bot_input_message_max_chars()].strip()
         tokenized_message: Tensor = self.tokenizer.encode(text_to_encode)
         channel_history: Tensor = self.channel.get_tokens(self.tokenizer)
 
@@ -58,19 +50,12 @@ class Pipeline:
             .build()
         )
 
-        return self.generate(input_tokens)
-
-    def log_message(self, message: Message) -> None:
-        self.log.info(
-            f"(#{message.channel.name}) {message.author.name}: {message.content}"
-        )
-
-    def generate(self, input_tokens: Tensor | None = None) -> str:
-        return self.generate_until_valid(input_tokens)
+        # Snapshot the prompt before yielding so later chat cannot mutate it.
+        return await asyncio.to_thread(self.generate_until_valid, input_tokens)
 
     def is_output_valid(self, line: str) -> bool:
         return (
-            len(line) > 0
+            0 < len(line) <= 500  # Twitch's hard limit also applies to long rolls.
             and (" " in line or roll(0.5))
             and (len(line) >= 3 or roll(0.25))
             and (len(line) <= self._config.bot_output_max_length() or roll(0.1))
@@ -93,7 +78,6 @@ class Pipeline:
                 if self.is_output_valid(decoded):
                     return decoded
             except Exception as e:
-                log.info(f"Error while generating: {e}")
-                pass
+                log.warning("Error while generating: %s", e)
 
         return "I don't know what to say!"

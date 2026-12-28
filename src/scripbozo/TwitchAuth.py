@@ -1,156 +1,133 @@
-import logging
+import errno
+import getpass
+import json
 import os
+import time
 from dataclasses import dataclass
-from dataclasses import field
-from datetime import datetime
-from math import ceil
-from typing import Any
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import parse_qs, urlsplit
 
-import requests
-import ujson
-from scripbozo.Config import Config
-from scripbozo.util.CustomLogger import CustomLogger
-from typing_extensions import Self
+import twitchio
+from twitchio.authentication import OAuth, ValidateTokenPayload
 
-TWITCH_OAUTH_URL: str = "https://id.twitch.tv/oauth2/token"
+CHAT_SCOPES = {"user:read:chat", "user:write:chat"}
+REDIRECT_URI = "http://localhost:4343/oauth/callback"
 
-log: logging.Logger = CustomLogger(__name__).get_logger()
+
+class AuthError(ValueError):
+    """An authentication error safe to show to the operator."""
 
 
 @dataclass
-class TwitchAuthData:
-    """Data type for the response from the Twitch API."""
-
-    data: dict[str, Any] = field(default_factory=dict)
-
-    def __str__(self) -> str:
-        return self.to_json()
-
-    def to_json(self) -> str:
-        return ujson.dumps(self.data)
-
-    def save_to_file(self, path: str) -> None:
-        with open(path, "w") as f:
-            ujson.dump(self.data, f, indent=4)
-
-    def from_json(self, data: str) -> Self:
-        self.data = ujson.loads(data)
-        return self
-
-    def get_auth_token(self) -> str:
-        return self.data["auth_token"]
-
-    def get_expiration_time(self) -> int:
-        return self.data["creation_time"] + self.data["expires_in"]
-
-    def get_refresh_token(self) -> str:
-        return self.data["refresh_token"]
-
-    def from_response(self, response: requests.Response) -> Self:
-        self.data["auth_token"] = response.json()["access_token"]
-        self.data["expires_in"] = response.json()["expires_in"]
-        self.data["refresh_token"] = response.json()["refresh_token"]
-        self.data["creation_time"] = ceil(datetime.now().timestamp())
-        return self
-
-    def is_expired(self) -> bool:
-        log.debug(
-            "Refresh token expires at"
-            f" {datetime.fromtimestamp(self.get_expiration_time())}."
-        )
-        return self.get_expiration_time() < ceil(datetime.now().timestamp())
-
-
 class TwitchAuth:
-    _config: Config
-    client_id: str
-    client_secret: str
-    data: TwitchAuthData
+    """Keep SCRIPBOZO's token file while TwitchIO manages validation and refresh."""
 
-    def __init__(self, config: Config, client_id: str, client_secret: str) -> None:
-        self._config = config
-        self.client_id = client_id
-        self.client_secret = client_secret
-        self.setup_refresh_token()
+    path: Path
+    nick: str
 
-    def setup_refresh_token(self) -> None:
+    async def authorize(self, client_id: str, client_secret: str) -> None:
+        """One-time authorization code flow without a public callback server."""
+        oauth = OAuth(
+            client_id=client_id, client_secret=client_secret, redirect_uri=REDIRECT_URI
+        )
         try:
-            file_path: str = self._config.twitch_auth_json()
-            if os.path.exists(file_path):
-                self.data = self.__load_from_file(file_path)
-            else:
-                self.data = self.__load_from_env()
-        except Exception as e:
-            log.exception(e)
-            self.data = TwitchAuthData()
+            request = oauth.get_authorization_url(
+                scopes=twitchio.Scopes(sorted(CHAT_SCOPES)), force_verify=True
+            )
+            print(
+                f"Open this URL as {self.nick} and approve chat access:\n{request.url}"
+            )
+            callback = urlsplit(
+                getpass.getpass("Paste the full localhost redirect URL: ").strip()
+            )
+            params = parse_qs(callback.query)
+            if callback._replace(query="").geturl() != REDIRECT_URI or params.get(
+                "state"
+            ) != [request.state]:
+                raise AuthError(
+                    "Unexpected Twitch redirect URL or state. Run --authorize again."
+                )
+            if not params.get("code"):
+                raise AuthError("Twitch did not grant authorization.")
+            pair = await oauth.user_access_token(params["code"][0])
+            self.verify(await oauth.validate_token(pair.access_token), client_id)
+            self.save(pair.access_token, pair.refresh_token, pair.expires_in)
+            print(f"Saved credentials for {self.nick} to {self.path}.")
+        finally:
+            await oauth.close()
 
-        if self.data.is_expired():
-            self.refresh_token()
-
-    @staticmethod
-    def __load_from_file(file_path: str) -> TwitchAuthData:
-        log.info(f"Loading auth data from {file_path}")
-        with open(file_path, "r") as f:
-            file: str = f.read()
-            data: TwitchAuthData = TwitchAuthData().from_json(file)
-            if not data:
-                raise Exception("No Twitch auth data found in file.")
-            return data
-
-    @staticmethod
-    def __load_from_env() -> TwitchAuthData:
-        log.info("Loading auth data from environment variables.")
-        data: TwitchAuthData = TwitchAuthData()
-        data.data["auth_token"] = os.environ["TWITCH_AUTH_TOKEN"]
-        data.data["expires_in"] = os.environ["TWITCH_AUTH_EXPIRES_IN"]
-        data.data["refresh_token"] = os.environ["TWITCH_AUTH_REFRESH_TOKEN"]
-        data.data["creation_time"] = os.environ["TWITCH_AUTH_CREATION_TIME"]
-        return data
-
-    def save_to_file(self) -> None:
-        file_path = self._config.twitch_auth_json()
-        log.info(f"Saving new auth data to {file_path}")
-        self.data.save_to_file(file_path)
-
-    def request_new_token_using_refresh(self) -> Any:
-        log.info("Requesting new token using refresh token.")
-        url: str = TWITCH_OAUTH_URL
-        params: dict[str, str] = {
-            "grant_type": "refresh_token",
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-            "refresh_token": self.data.get_refresh_token(),
-        }
-        response: requests.Response = requests.post(url, params=params)
-        return TwitchAuthData().from_response(response)
-
-    def request_new_token(self) -> Any:
-        log.info("Requesting new auth and refresh tokens.")
-
-        {
-            "grant_type": "refresh_token",
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-            "refresh_token": self.data.get_refresh_token(),
-        }
-
-    def update_data(self, data: TwitchAuthData) -> None:
-        self.data = data
-        self.save_to_file()
-
-    def refresh_token(self) -> None:
+    def read(self) -> tuple[str, str]:
         try:
-            if self.refresh_token:
-                log.info("Refreshing token.")
-                data: TwitchAuthData = self.request_new_token_using_refresh()
-                self.update_data(data)
-            else:
-                log.info("No refresh token, manual intervention required")
+            data = json.loads(self.path.read_text())
+        except FileNotFoundError:
+            data = {
+                "auth_token": os.getenv("TWITCH_AUTH_TOKEN"),
+                "refresh_token": os.getenv("TWITCH_AUTH_REFRESH_TOKEN"),
+            }
+        except json.JSONDecodeError:
+            raise AuthError(f"Invalid JSON in {self.path}.") from None
 
-        except Exception as e:
-            log.exception(e)
+        if isinstance(data, dict):
+            token, refresh = data.get("auth_token"), data.get("refresh_token")
+            if isinstance(token, str) and isinstance(refresh, str):
+                token = token.strip().removeprefix("oauth:").strip()
+                if token and refresh.strip():
+                    return token, refresh.strip()
+        raise AuthError(
+            f"Missing Twitch token pair for {self.path}. Run with --authorize."
+        )
 
-    def get_token(self) -> str:
-        if not self.data or self.data.is_expired():
-            self.refresh_token()
-        return self.data.get_auth_token()
+    def verify(self, identity: ValidateTokenPayload, client_id: str) -> str:
+        if not identity.user_id or not identity.login:
+            raise AuthError("Chat requires a Twitch user token. Run with --authorize.")
+        if identity.client_id != client_id:
+            raise AuthError(
+                "Twitch token does not match CLIENT_ID. Run with --authorize."
+            )
+        if identity.login.lower() != self.nick.lower():
+            raise AuthError(
+                "Twitch token does not match NICK. Run with --authorize as the bot."
+            )
+        missing = CHAT_SCOPES.difference(identity.scopes or ())
+        if missing:
+            raise AuthError(
+                f"Missing {', '.join(sorted(missing))}. Run with --authorize."
+            )
+        return identity.user_id
+
+    async def load(self, client: twitchio.Client) -> str:
+        token, refresh = self.read()
+        try:
+            identity = await client.add_token(token, refresh)
+        except twitchio.InvalidTokenException as error:
+            # TwitchIO can include the actual token in its exception message.
+            raise AuthError(
+                f"Twitch token validation or refresh failed (HTTP {error.status}). Run with --authorize."
+            ) from None
+        user_id = self.verify(identity, client.http.client_id)
+        # add_token can refresh before the client's setup hook even runs.
+        current = client.tokens[user_id]
+        if (current["token"], current["refresh"]) != (token, refresh):
+            self.save(current["token"], current["refresh"], identity.expires_in)
+        return user_id
+
+    def save(self, token: str, refresh: str, expires_in: int) -> None:
+        data = {
+            "auth_token": token,
+            "refresh_token": refresh,
+            "creation_time": int(time.time()),
+            "expires_in": expires_in,
+        }
+        path = self.path.resolve()
+        contents = json.dumps(data, indent=4) + "\n"
+        with NamedTemporaryFile("w", dir=path.parent, delete_on_close=False) as f:
+            f.write(contents)
+            f.close()
+            try:
+                os.replace(f.name, path)
+            except OSError as error:
+                # A Docker bind mount of just the token file cannot be renamed.
+                if error.errno != errno.EBUSY:
+                    raise
+                path.write_text(contents)

@@ -5,16 +5,15 @@ description = "A Twitch chatbot based on GPT2 trained on MOONMOON's chat logs"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-    "aiolimiter>=1.2.1",
-    "python-dotenv>=1.1.1",
-    "requests>=2.32.5",
-    "transformers>=4.57.1",
-    # Last IRC-based release; 3.x is EventSub-only.
-    "twitchio==2.10.0",
-    "ujson>=5.11.0",
+    "aiohttp>=3.14.5,<4",
+    "aiolimiter>=1.3.0",
+    "python-dotenv>=1.2.5",
+    "transformers>=5.27.1,<6",
+    "twitchio>=3.3.3,<4",
 ]
 
 [project.optional-dependencies]
+cpu = ["torch==2.16.0"]
 rocm = ["torch==2.16.0+rocm10.2", "triton-rocm>=3.9.0"]
 xpu = ["torch==2.16.0+xpu", "triton-xpu>=3.9.1"]
 
@@ -31,7 +30,6 @@ build-backend = "hatchling.build"
 constraint-dependencies = [
     "rocm==10.2.*",
     "rocm-sdk-core==10.2.*",
-    "rocm-sdk-devel==10.2.*",
     "rocm-sdk-device-gfx1010==10.2.*",
     "rocm-sdk-device-gfx1011==10.2.*",
     "rocm-sdk-device-gfx1012==10.2.*",
@@ -59,13 +57,18 @@ constraint-dependencies = [
     "rocm-sdk-device-gfx950==10.2.*",
     "rocm-sdk-libraries==10.2.*",
 ]
-index-strategy = "unsafe-best-match"
 conflicts = [
     [
+        { extra = "cpu" },
         { extra = "rocm" },
         { extra = "xpu" },
     ],
 ]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [[tool.uv.index]]
 name = "pytorch-rocm"
@@ -81,7 +84,6 @@ explicit = true
 [tool.uv.sources]
 rocm = { index = "pytorch-rocm" }
 rocm-sdk-core = { index = "pytorch-rocm" }
-rocm-sdk-devel = { index = "pytorch-rocm" }
 rocm-sdk-device-gfx1010 = { index = "pytorch-rocm" }
 rocm-sdk-device-gfx1011 = { index = "pytorch-rocm" }
 rocm-sdk-device-gfx1012 = { index = "pytorch-rocm" }
@@ -109,6 +111,7 @@ rocm-sdk-device-gfx942 = { index = "pytorch-rocm" }
 rocm-sdk-device-gfx950 = { index = "pytorch-rocm" }
 rocm-sdk-libraries = { index = "pytorch-rocm" }
 torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
     { index = "pytorch-rocm", extra = "rocm" },
     { index = "pytorch-xpu", extra = "xpu" },
 ]
@@ -122,9 +125,9 @@ triton-xpu = [
 
 [dependency-groups]
 dev = [
-    "pre-commit>=4.2.0",
-    "ruff>=0.12.0",
-    "setuptools>=80.9.0",
+    "pre-commit>=4.7.0",
+    "ruff>=0.17.8",
+    "setuptools>=84.2.1",
 ]
 
 [tool.ruff.lint]
