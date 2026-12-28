@@ -2,7 +2,8 @@ from logging import Logger
 
 import torch
 from torch import Tensor
-from transformers.models.gpt2.modeling_gpt2 import GPT2LMHeadModel as BaseModel
+from transformers import GPT2Config
+from transformers import GPT2LMHeadModel as BaseModel
 
 from scripbozo.interfaces.LanguageModel import LanguageModel
 from scripbozo.ModelConfig import ModelConfig
@@ -21,13 +22,26 @@ class GPT2Model(LanguageModel):
         super().__init__()
         self._config = config
 
-        model = (
-            BaseModel.from_pretrained(self._config.path())
-            .to(torch.bfloat16)
-            .to(self.device())
-        )
-
-        self.wrappedModel = model
+        # The original checkpoint declares a padding token just past the vocabulary.
+        settings, _ = GPT2Config.get_config_dict(config.path())
+        vocab_size = settings.get("vocab_size", GPT2Config.vocab_size)
+        pad = settings.get("pad_token_id")
+        if pad is not None and not 0 <= pad < vocab_size:
+            settings["pad_token_id"] = settings.get(
+                "eos_token_id", GPT2Config.eos_token_id
+            )
+        self.wrappedModel = BaseModel.from_pretrained(
+            config.path(), config=GPT2Config.from_dict(settings), dtype=torch.bfloat16
+        ).to(self.device())
+        generation = self.wrappedModel.generation_config
+        # Transformers also reads generation settings directly from the checkpoint.
+        if (
+            generation.pad_token_id is None
+            or not 0 <= generation.pad_token_id < vocab_size
+        ):
+            generation.pad_token_id = self.wrappedModel.config.pad_token_id
+        # The bot sets max_new_tokens independently of the checkpoint's max_length.
+        generation.max_length = None
 
     def device(self) -> str:
         return self._config.cuda_device()
@@ -59,10 +73,10 @@ class GPT2Model(LanguageModel):
     def max_input_length(self) -> int:
         return self.model_max_tokens() - self.output_max_tokens()
 
-    def generate(self, _tokens: Tensor) -> Tensor:
-        log.debug(f"generate({_tokens})")
+    def generate(self, model_input: Tensor) -> Tensor:
+        log.debug(f"generate({model_input})")
 
-        tokens: Tensor = self.trim_tokens_to_max_input_length(_tokens)
+        tokens: Tensor = self.trim_tokens_to_max_input_length(model_input)
         attention_mask: Tensor = torch.ones_like(tokens)
 
         generated: Tensor = self.wrappedModel.generate(
