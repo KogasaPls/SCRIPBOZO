@@ -1,3 +1,6 @@
-.git
-.env
-.venv
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+**/__pycache__/
